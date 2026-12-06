@@ -87,11 +87,22 @@ def _withdraw_claim(conn: sqlite3.Connection, claim_id: int, reason: str) -> dic
     return _row_to_dict(row)
 
 
-def _pool_frames(conn: sqlite3.Connection) -> list[dict[str, Any]]:
-    rows = conn.execute(
+def _pool_frames(conn: sqlite3.Connection, target: str | None = None) -> list[dict[str, Any]]:
+    """读取候选池（好片且未领用）。
+
+    指定目标时在 SQL 层过滤，只把该目标的帧取进内存；排序由数据库完成，
+    保证同一已提交状态下读到的序列固定。
+    """
+    sql = (
         "SELECT frame_no, target, filter, midpoint_sec, qc, active_claim_id "
         "FROM frames WHERE qc = 'good' AND active_claim_id IS NULL"
-    ).fetchall()
+    )
+    params: list[Any] = []
+    if target is not None:
+        sql += " AND target = ?"
+        params.append(target)
+    sql += " ORDER BY target, filter, midpoint_sec, frame_no"
+    rows = conn.execute(sql, params).fetchall()
     return [_row_to_dict(r) for r in rows]
 
 
@@ -104,6 +115,8 @@ def health() -> dict[str, str]:
 
 @app.get("/status", tags=["0. 运维"], summary="全局状态（重启后可查可办）")
 def status() -> StatusOut:
+    # 统计、时差上限、候选池在同一个只读事务（同一已提交快照）内读取；
+    # 事务结束（连接关闭）后才在内存里求解，求解期间不占用任何数据库事务。
     with db.read_tx() as conn:
         cfg = _get_config(conn)
         frame_stats = conn.execute(
@@ -121,9 +134,9 @@ def status() -> StatusOut:
             " SUM(CASE WHEN status = 'withdrawn' THEN 1 ELSE 0 END) AS claims_withdrawn "
             "FROM claims"
         ).fetchone()
-        candidates = (
-            build_candidates(_pool_frames(conn), cfg["max_time_diff"]) if cfg else []
-        )
+        pool = _pool_frames(conn) if cfg else []
+        max_diff = cfg["max_time_diff"] if cfg else None
+    candidates = build_candidates(pool, max_diff) if cfg else []
     s = _row_to_dict(frame_stats)
     cs = _row_to_dict(claim_stats)
     return StatusOut(
@@ -285,12 +298,13 @@ def get_frame(frame_no: str) -> FrameOut:
     summary="候选单：未领用好片凑出的最多帧对（一帧只出现在一对）",
 )
 def candidates(target: str | None = Query(None, description="可选，只看某个目标")) -> list[PairCandidate]:
+    # 指定目标时由 SQL 只取该目标的候选帧；读事务在求解前结束，
+    # 求解期间领用/改判的写入不被阻塞，入账后的新查询自然读到新状态。
     with db.read_tx() as conn:
         cfg = _require_config(conn)
-        pool = _pool_frames(conn)
-    if target is not None:
-        pool = [f for f in pool if f["target"] == target]
-    return build_candidates(pool, cfg["max_time_diff"])
+        pool = _pool_frames(conn, target)
+        max_diff = cfg["max_time_diff"]
+    return build_candidates(pool, max_diff)
 
 
 # ---------- 领用 ----------

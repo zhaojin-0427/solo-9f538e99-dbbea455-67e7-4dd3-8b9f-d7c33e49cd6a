@@ -33,8 +33,24 @@ DB_PATH=./night.db uvicorn app.main:app --host 0.0.0.0 --port 8000
 3. `|midpoint_sec(B) - midpoint_sec(V)| <= max_time_diff`（上限由 `PUT /config` 设定，秒）；
 4. 两帧均未被领用（`active_claim_id IS NULL`）。
 
-候选单对每个目标分别求**最大二分图匹配**（Kuhn 算法），保证全局帧对数量最多且一帧
-不会出现在两对中；输出按帧号排序，结果确定。
+候选单对每个目标分别求**最大二分图匹配**。按曝光中点排序后，每个 B 帧在时差
+窗口内的可选 V 帧是连续区间（凸二分图），因此用双指针贪心即可求最大匹配，
+无需保存 B×V 邻接表：求解的额外内存只有两侧排序列表与每帧一个占用标记，
+随候选池帧数**线性增长**；排序键统一为 `(midpoint_sec, frame_no)`，同一输入
+必然得到同一份候选单，不依赖数据库返回顺序。
+
+### 大规模候选池的内存与一致性设计
+
+- **目标过滤下推 SQL**：`GET /candidates?target=X` 直接在 SQLite 用
+  `WHERE target = ?` 只取该目标的候选帧，不再全表取回后在内存过滤；
+  结果集按 `(target, filter, midpoint_sec, frame_no)` 排序，输入确定。
+- **读事务在求解前结束**：`/candidates` 与 `/status` 都在单个只读事务里取齐
+  配置、统计与候选池快照，事务提交（连接关闭）后才在内存里跑匹配。求解期间
+  不占用数据库事务，领用与改判照常入账；入账完成后发起的新查询读到新状态。
+- **`/status` 单一快照**：统计字段、时差上限与候选单来自同一个只读事务的
+  同一已提交状态，不会出现“统计是新状态、候选单是旧状态”的撕裂。
+- 配对规则、回包字段与排序均未变化；多个最大匹配并存时，采用上述固定排序键
+  下的确定性贪心配法（计算更省时，结果可复现）。
 
 ## 三、接口一览（共 9 个路径）
 
@@ -80,9 +96,17 @@ pip install -r requirements.txt httpx pytest
 pytest -q
 ```
 
-`tests/` 共 10 个用例，覆盖：配置校验、最大匹配候选单、领用全冲突路径、改判撤回与
+`tests/` 共 20 个用例，覆盖：配置校验、最大匹配候选单、领用全冲突路径、改判撤回与
 搭档帧回池、迟到补报与反复改判、已领用帧要素锁定、补片对照、400 请求并发无重复领用、
-以及**真实杀掉 uvicorn 进程后用同一 SQLite 文件重启**的持久化与继续办公验证。
+真实杀掉 uvicorn 进程后用同一 SQLite 文件重启的持久化验证；以及本次优化新增的：
+
+- 密集配对（单目标 600/800 帧）仍凑出最多帧对、一帧只出现一次、重复查询结果固定；
+- `tracemalloc` 实测求解峰值内存随帧数线性（帧数翻倍、峰值约翻倍，断言上界 2.6 倍）；
+- 400 组随机数据与参照 Kuhn 实现对照，贪心结果始终为最大基数且合法、可复现；
+- 指定 `target` 时抓到的 SQL 含 `target = ?` 谓词（下推验证），不带 target 时不含；
+- 间谍事务验证两个接口都严格按“进入读事务 → 退出读事务 → 求解”执行；
+- 真实 uvicorn 进程上边连续求解边并发领用/改判 30 轮：无阻塞、无 5xx，
+  入账后的新查询取新状态（撤回 30 条、回池 V 帧重新入候选单）。
 
 ## 六、目录结构
 
@@ -90,9 +114,9 @@ pytest -q
 app/
   db.py        # SQLite 连接、schema、读写事务（写事务 BEGIN IMMEDIATE + 进程锁）
   schemas.py   # Pydantic 模型（filter 字段用 filter_ + alias 避免与基类方法冲突）
-  pairing.py   # 最大二分图匹配与入账前配对校验
-  main.py      # FastAPI 路由
-tests/         # pytest 端到端 + 并发 + 重启持久化
+  pairing.py   # 凸二分图双指针最大匹配（O(n log n)、额外内存 O(n)）与入账前配对校验
+  main.py      # FastAPI 路由（目标过滤下推 SQL；读事务结束后再求解）
+tests/         # pytest 端到端 + 并发 + 重启持久化 + 内存/下推/事务时序优化项
 demo/          # /docs 演示步骤与 curl 脚本
 Dockerfile
 docker-compose.yml
@@ -100,8 +124,13 @@ docker-compose.yml
 
 ## 七、待补事项 / 设计取舍
 
-- 本环境未提供 Docker daemon，镜像未在此实际构建；Dockerfile 与 compose 已通过 YAML/
-  内容校验，部署机执行 `docker compose up --build` 即可。
+- 本环境未提供 Docker daemon，镜像未在此实际构建；Dockerfile 与 compose 已通过 YAML
+  内容与依赖导入校验，并在本机用同一命令
+  （`uvicorn app.main:app --workers 1`）实际起服务验证 `/docs`、`/health` 与演示脚本；
+  部署机执行 `docker compose up --build` 即可。
+- 双指针贪心依赖“按中点排序后邻居为连续区间”这一凸性，由时差窗口规则天然保证；
+  若将来配对条件引入非区间约束（如离散可用时段），需换回通用匹配，但仍可保持
+  隐式邻接的线性内存实现。
 - 服务按单晚单实例设计：uvicorn 单 worker + SQLite 写锁满足并发领用；若未来多实例
   水平扩展，需换用 Postgres 等支持行锁的库。
 - 帧号按字符串处理（兼容字母+数字命名）；曝光中点为当晚相对秒，浮点比较。
