@@ -1,0 +1,20 @@
+services:
+  night-api:
+    build: .
+    image: night-pairing-api:1.0
+    container_name: night-pairing-api
+    ports:
+      - "8000:8000"
+    volumes:
+      - night-data:/data
+    environment:
+      DB_PATH: /data/night.db
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+volumes:
+  night-data:
